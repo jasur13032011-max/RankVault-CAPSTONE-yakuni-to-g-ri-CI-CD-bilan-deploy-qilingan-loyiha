@@ -633,3 +633,150 @@ Render
 Want me to add a live smoke-test step after deploy?
 
 Yes
+1. Batafsil README.md
+Quyidagi README.md fayli arxitektura, O(1) kesh, POST /scores endpointi, GitHub Actions (test.yml va deploy.yml), set -euo pipefail va Render deploy jarayonini qamrab oladi:
+
+Markdown
+# RankVault
+
+RankVault — foydalanuvchi reytinglarini boshqarish, `O(1)` tezkor keshlash, xavfsiz xabarnomalar yuborish va GitHub Actions + Render orqali avtomatlashtirilgan CI/CD deploy jarayoniga ega Flask backend ilovasi.
+
+## Loyiha tuzilmasi
+
+```text
+rankvault/
+├── .github/
+│   └── workflows/
+│       ├── test.yml
+│       └── deploy.yml
+├── scripts/
+│   └── run_tests.sh
+├── app/
+│   ├── __init__.py
+│   ├── cache.py
+│   ├── notifications.py
+│   └── main.py
+├── tests/
+│   ├── __init__.py
+│   ├── test_notifications.py
+│   └── test_scores_and_cache.py
+├── requirements.txt
+├── Procfile
+└── README.md
+Asosiy komponentlar
+app/cache.py (RankCache): Python dict asosida username -> rank xaritasini o‘rtacha O(1) vaqtda o‘qish (get), yozish/yangilash (set), o‘chirish (delete) va eng yuqori n ta o‘rinni olish (top_n) imkonini beradi.
+
+app/notifications.py (notify_top_10_safe): Tashqi xabar xizmatini (send_top_10_notification) try / except blokida chaqiradi. TimeoutError yoki boshqa xatolik yuz bersa ham istisnoni tashqariga chiqarmasdan False qaytaradi.
+
+app/main.py (Flask API):
+
+GET /health — servis holatini tekshiradi (200 OK).
+
+POST /scores — foydalanuvchi ballini saqlaydi, reytinglarni qayta hisoblaydi, keshni yangilaydi, notify_top_10_safe() ni chaqiradi va xabarnoma xizmati xato bersa ham ballni saqlab 201 Created qaytaradi.
+
+Lokal ishga tushirish va testlar
+Bash
+python -m venv .venv
+source .venv/bin/activate  # Windows: .venv\Scripts\activate
+pip install -r requirements.txt
+
+# Testlarni pipefail bilan ishga tushirish
+./scripts/run_tests.sh
+
+# Flask serverni ishga tushirish
+flask --app app.main:app run --reload
+CI/CD pipeline (GitHub Actions)
+.github/workflows/test.yml: Har push va pull_request da ./scripts/run_tests.sh orqali pytest --cov=app ni ishga tushiradi.
+
+scripts/run_tests.sh: set -euo pipefail ishlatadi, shuning uchun pytest xato qaytarsa, tee ortidan ham pipeline chiqish kodi 0 bo‘lib qolmaydi.
+
+.github/workflows/deploy.yml: deploy job needs: test ga bog‘langan. Agar test muvaffaqiyatsiz bo‘lsa, deploy ishga tushmaydi (skipped).
+
+Render hostingga deploy qilish
+Render dashboardda Web Service yarating (Build Command: pip install -r requirements.txt, Start Command: gunicorn app.main:app).
+
+Render servis sozlamalaridan Deploy Hook URL ni oling va GitHub repository Secrets bo‘limiga DEPLOY_HOOK_URL nomi bilan qo‘shing.
+
+Ixtiyoriy smoke-test uchun live manzilni RENDER_APP_URL secret sifatida saqlang.
+
+main branchga push qiling — testlar o‘tgach deploy job Render webhook'ini chaqiradi.
+
+
+---
+
+### 2. Qo‘shimcha testlar (`tests/test_scores_and_cache.py`)
+
+Endpoint validatsiyasi, reyting tartibi va `RankCache` chekka holatlarini qamrab olish uchun alohida test fayli:
+
+```python
+from __future__ import annotations
+
+import pytest
+
+from app import main
+from app.cache import RankCache
+
+
+@pytest.fixture(autouse=True)
+def clean_state() -> None:
+    main.scores_db.clear()
+    main.rank_cache.clear()
+
+
+def test_rank_cache_top_n_and_clear() -> None:
+    cache = RankCache({"user_c": 3, "user_a": 1, "user_b": 2})
+    assert cache.top_n(2) == [("user_a", 1), ("user_b", 2)]
+    assert cache.top_n(0) == []
+    assert len(cache) == 3
+
+    cache.clear()
+    assert len(cache) == 0
+    assert "user_a" not in cache
+
+
+def test_post_scores_recalculates_ranks_properly() -> None:
+    app = main.create_app()
+    client = app.test_client()
+
+    r1 = client.post("/scores", json={"username": "ali", "score": 100})
+    assert r1.status_code == 201
+    assert r1.get_json()["rank"] == 1
+
+    r2 = client.post("/scores", json={"username": "vali", "score": 200})
+    assert r2.status_code == 201
+    assert r2.get_json()["rank"] == 1
+    assert main.rank_cache.get("ali") == 2
+
+
+def test_post_scores_rejects_invalid_payload() -> None:
+    app = main.create_app()
+    client = app.test_client()
+
+    bad_score = client.post("/scores", json={"username": "ali", "score": -10})
+    assert bad_score.status_code == 400
+
+    bad_user = client.post("/scores", json={"username": "   ", "score": 50})
+    assert bad_user.status_code == 400
+3. Mantiqiy commitlar oqimi (git tarixni boyitish uchun)
+Keyingi o‘zgarishlarni bitta katta commitga emas, har bir vazifani alohida commit qilib yuboring:
+
+Bash
+git add app/cache.py
+git commit -m "feat(cache): implement O(1) RankCache using dict"
+
+git add app/notifications.py
+git commit -m "feat(notifications): add fault-tolerant notify_top_10_safe wrapper"
+
+git add app/main.py requirements.txt Procfile
+git commit -m "feat(api): add Flask /health and POST /scores endpoints"
+
+git add tests/test_notifications.py tests/test_scores_and_cache.py
+git commit -m "test: add unit and integration tests including failure cases"
+
+git add scripts/run_tests.sh .github/workflows/test.yml .github/workflows/deploy.yml
+git commit -m "ci: configure pytest coverage, pipefail, and gated deploy workflow"
+
+git add README.md
+git commit -m "docs: document architecture, CI/CD guardrails, and Render deploy"
+
+git push origin main
